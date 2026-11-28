@@ -53,6 +53,10 @@ BOOL CreateDirectoryW(const wchar_t* path, void* sa);
 BOOL MoveFileExW(const wchar_t* from, const wchar_t* to, DWORD flags);
 BOOL CreateProcessW(const wchar_t* app, wchar_t* cmd, void* pa, void* ta, BOOL inherit, DWORD flags,
                     void* env, const wchar_t* cwd, STARTUPINFOW* si, PROCESS_INFORMATION* pi);
+HANDLE CreateFileW(const wchar_t* name, DWORD access, DWORD share, void* sa, DWORD disp, DWORD flags, HANDLE tmpl);
+BOOL WriteFile(HANDLE h, const char* buf, DWORD len, DWORD* written, void* overlapped);
+BOOL WaitNamedPipeW(const wchar_t* name, DWORD timeout);
+DWORD GetCurrentProcessId(void);
 typedef BOOL (__stdcall *WNDENUMPROC)(HWND, intptr_t);
 BOOL EnumWindows(WNDENUMPROC cb, intptr_t lp);
 DWORD GetWindowThreadProcessId(HWND h, DWORD* pid);
@@ -62,6 +66,8 @@ int GetWindowTextW(HWND h, wchar_t* buf, int max);
 int GetClassNameW(HWND h, wchar_t* buf, int max);
 BOOL GetWindowRect(HWND h, RECT* r);
 HWND GetForegroundWindow(void);
+BOOL IsZoomed(HWND h);
+DWORD GetFileAttributesW(const wchar_t* path);
 HMONITOR MonitorFromWindow(HWND h, DWORD flags);
 BOOL GetMonitorInfoW(HMONITOR m, MONITORINFO* mi);
 DWORD GetFileVersionInfoSizeW(const wchar_t* f, DWORD* handle);
@@ -79,13 +85,6 @@ local GAME_AUDIO_NAME    = "Game Audio"
 local DISCORD_AUDIO_NAME = "Discord Audio"
 local FULLSCREEN_CONFIRM_SEC = 5
 
-local SOUNDS = {
-  start = "C:\\Windows\\Media\\Speech On.wav",
-  stop  = "C:\\Windows\\Media\\Speech Off.wav",
-  saved = "C:\\Windows\\Media\\Windows Proximity Connection.wav",
-  warn  = "C:\\Windows\\Media\\Windows Information Bar.wav",
-}
-
 local DEFAULT_MAP = table.concat({
   "GTA5.exe=GTA 5", "GTA5_Enhanced.exe=GTA 5", "GTA5_BE.exe=GTA 5",
 }, "\n")
@@ -99,7 +98,8 @@ local NON_GAMES = {}
 for _, e in ipairs({
   "obs64.exe", "explorer.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
   "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "opera_gx.exe", "brave.exe",
-  "vivaldi.exe", "arc.exe", "iexplore.exe", "discord.exe", "discordptb.exe", "discordcanary.exe",
+  "vivaldi.exe", "arc.exe", "iexplore.exe", "zen.exe", "librewolf.exe", "floorp.exe",
+  "waterfox.exe", "thorium.exe", "chromium.exe", "browser.exe", "duckduckgo.exe", "sidekick.exe", "discord.exe", "discordptb.exe", "discordcanary.exe",
   "spotify.exe", "vlc.exe", "mpc-hc64.exe", "mpc-hc.exe", "mpc-be64.exe", "potplayermini64.exe",
   "potplayer64.exe", "wmplayer.exe", "video.ui.exe", "microsoft.media.player.exe",
   "microsoft.photos.exe", "photos.exe", "applicationframehost.exe", "powerpnt.exe",
@@ -140,6 +140,15 @@ local LIBRARY_PATTERNS = {
 local GFX_DLLS = {
   ["d3d9.dll"] = true, ["d3d10.dll"] = true, ["d3d10_1.dll"] = true, ["d3d11.dll"] = true,
   ["d3d12.dll"] = true, ["vulkan-1.dll"] = true, ["opengl32.dll"] = true,
+}
+
+-- Browser engines: anything that loads these is a browser or a browser-based app.
+local BROWSER_DLLS = {
+  ["xul.dll"] = true, ["mozglue.dll"] = true,                        -- Firefox, Zen, LibreWolf, Floorp...
+  ["chrome.dll"] = true, ["chrome_elf.dll"] = true,                  -- Chrome, Brave, Vivaldi, Opera, Arc...
+  ["msedge.dll"] = true, ["msedge_elf.dll"] = true,                  -- Edge
+  ["libcef.dll"] = true,                                             -- CEF apps
+  ["qt5webenginecore.dll"] = true, ["qt6webenginecore.dll"] = true,  -- Qt WebEngine apps
 }
 
 -- Folder names to skip when deriving a game name from its install path.
@@ -201,12 +210,17 @@ local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 local function sanitize(name) return trim((name:gsub('[<>:"/\\|%?%*%c]', "_"))) end
 
 -- ---------------------------------------------------------------- toasts
-local function toast(kind, title, sub)
-  if not cfg.toasts and not cfg.sounds then return end
+-- ClipToast.exe runs next to OBS as a small server (started on script load, exits with OBS).
+-- Toasts are sent to it over a named pipe, so they appear instantly.
+local PIPE_W = u2w("\\\\.\\pipe\\OBSClipToast")
+local toast_queue = {}
+local server_started_at = -1e9
+
+local function start_toast_server()
+  if now_sec() - server_started_at < 3 then return end
+  server_started_at = now_sec()
   local exe = (script_path():gsub("/", "\\")) .. "ClipToast.exe"
-  local function q(s) return '"' .. (s or ""):gsub('"', "'") .. '"' end
-  local cmd = q(exe) .. " " .. kind .. " " .. q(title) .. " " .. q(sub) .. " " ..
-              q(cfg.sounds and SOUNDS[kind] or "") .. " " .. (cfg.toasts and "1" or "0")
+  local cmd = '"' .. exe .. '" --server ' .. tonumber(C.GetCurrentProcessId())
   local si = ffi.new("STARTUPINFOW")
   si.cb = ffi.sizeof("STARTUPINFOW")
   local pi = ffi.new("PROCESS_INFORMATION")
@@ -216,6 +230,43 @@ local function toast(kind, title, sub)
   else
     warn("Could not start ClipToast.exe")
   end
+end
+
+local function pipe_write(msg)
+  for attempt = 1, 2 do
+    local h = C.CreateFileW(PIPE_W, 0x40000000, 0, nil, 3, 0, nil) -- GENERIC_WRITE, OPEN_EXISTING
+    if ffi.cast("intptr_t", h) ~= -1 then
+      local written = ffi.new("DWORD[1]")
+      local ok = C.WriteFile(h, msg, #msg, written, nil)
+      C.CloseHandle(h)
+      return ok ~= 0
+    end
+    -- busy (another toast being delivered) -> wait briefly; not running -> give up
+    if attempt == 1 and C.WaitNamedPipeW(PIPE_W, 250) == 0 then return false end
+  end
+  return false
+end
+
+local function flush_toasts()
+  while #toast_queue > 0 and pipe_write(toast_queue[1]) do table.remove(toast_queue, 1) end
+  if #toast_queue == 0 or now_sec() - server_started_at > 5 then
+    toast_queue = {}
+    obs.timer_remove(flush_toasts)
+  end
+end
+
+-- silent = true skips the sound (used when "saving" already played one)
+local function toast(kind, title, sub, silent)
+  local sound = (cfg.sounds and not silent) and "1" or "0"
+  local show = cfg.toasts and "1" or "0"
+  if sound == "0" and show == "0" then return end
+  local msg = table.concat({ kind, title or "", sub or "", sound, show }, "\31")
+  if #toast_queue == 0 and pipe_write(msg) then return end
+  -- server not running (first use, or it was closed): start it and deliver shortly
+  start_toast_server()
+  toast_queue[#toast_queue + 1] = msg
+  obs.timer_remove(flush_toasts)
+  obs.timer_add(flush_toasts, 100)
 end
 
 -- ---------------------------------------------------------------- processes
@@ -245,26 +296,41 @@ local function list_processes()
   return out
 end
 
--- true = uses a 3D API, false = does not, nil = could not inspect (e.g. anti-cheat)
-local function uses_3d(pid)
+-- Inspects loaded DLLs. Returns uses3d, is_browser:
+--   uses3d: true / false, or nil when the process can't be inspected (e.g. anti-cheat)
+--   is_browser: built on a browser engine (Firefox/Chromium/CEF/Qt WebEngine)
+local function inspect_modules(pid)
   local h = C.OpenProcess(0x0410, 0, pid) -- QUERY_INFORMATION | VM_READ
-  if h == nil then return nil end
+  if h == nil then return nil, false end
   local mods = ffi.new("void*[1024]")
   local needed = ffi.new("DWORD[1]")
-  local result = nil
+  local uses3d, browser = nil, false
   if C.K32EnumProcessModulesEx(h, mods, ffi.sizeof(mods), needed, 0x03) ~= 0 then
-    result = false
+    uses3d = false
     local n = math.min(tonumber(needed[0]) / ffi.sizeof("void*"), 1024)
     local name = ffi.new("wchar_t[260]")
     for i = 0, n - 1 do
-      if C.K32GetModuleBaseNameW(h, mods[i], name, 260) > 0 and GFX_DLLS[w2u(name):lower()] then
-        result = true
-        break
+      if C.K32GetModuleBaseNameW(h, mods[i], name, 260) > 0 then
+        local m = w2u(name):lower()
+        if GFX_DLLS[m] then uses3d = true end
+        if BROWSER_DLLS[m] then browser = true break end
       end
     end
   end
   C.CloseHandle(h)
-  return result
+  return uses3d, browser
+end
+
+local function file_exists(path)
+  return C.GetFileAttributesW(u2w(path)) ~= 0xFFFFFFFF
+end
+
+-- Electron / browser apps keep their engine files next to the exe.
+local function looks_like_app_shell(path)
+  local dir = path and path:match("^(.*)\\[^\\]+$")
+  if not dir then return false end
+  return file_exists(dir .. "\\resources\\app.asar") or file_exists(dir .. "\\xul.dll")
+      or file_exists(dir .. "\\chrome_100_percent.pak") or file_exists(dir .. "\\libcef.dll")
 end
 
 local function version_string(path, key)
@@ -398,6 +464,8 @@ local function is_fullscreen(hwnd)
   local mi = ffi.new("MONITORINFO")
   mi.cbSize = ffi.sizeof("MONITORINFO")
   if C.GetMonitorInfoW(mon, mi) == 0 then return false end
+  -- a maximized window can cover a monitor that has no taskbar; that's not a fullscreen game
+  if C.IsZoomed(hwnd) ~= 0 then return false end
   local r = ffi.new("RECT")
   if C.GetWindowRect(hwnd, r) == 0 then return false end
   local m = mi.rcMonitor
@@ -422,7 +490,9 @@ local function check_foreground()
   if clsname == "Progman" or clsname == "WorkerW" or not is_fullscreen(hwnd) then
     cand_pid = nil return nil
   end
-  if uses_3d(pid) == false then cand_pid = nil return nil end
+  if looks_like_app_shell(c.path) then cand_pid = nil return nil end
+  local uses3d, browser = inspect_modules(pid)
+  if uses3d == false or browser then cand_pid = nil return nil end
 
   local t = now_sec()
   if cand_pid ~= pid then cand_pid, cand_since = pid, t return nil end
@@ -518,7 +588,7 @@ local function try_moves()
   for _, m in ipairs(pending_moves) do
     if C.MoveFileExW(u2w(m.src), u2w(m.dst), 0x2 + 0x8) ~= 0 then
       log("Clip saved to " .. m.dst)
-      toast("saved", "Clip saved", "Clips\\" .. m.folder)
+      toast("saved", "Clip saved", "Clips\\" .. m.folder, true)
     else
       m.tries = m.tries + 1
       if m.tries < 20 then remaining[#remaining + 1] = m
@@ -559,6 +629,8 @@ local function save_pressed(pressed)
     toast("warn", "Replay buffer is off", "Start a game to begin buffering")
     return
   end
+  -- instant feedback; turns into "Clip saved" once the file is in its game folder
+  toast("saving", "Saving clip…", (active and active.game) or last_game or "")
   obs.obs_frontend_replay_buffer_save()
 end
 
@@ -752,11 +824,14 @@ function script_load(s)
 
   obs.obs_frontend_add_event_callback(on_event)
   obs.timer_add(poll, cfg.poll_ms)
+  start_toast_server()
   log("Game-Aware Replay Buffer loaded")
 end
 
 function script_unload()
   obs.timer_remove(poll)
   obs.timer_remove(try_moves)
+  obs.timer_remove(flush_toasts)
+  pipe_write("quit")
   if enum_cb then enum_cb:free() enum_cb = nil end
 end
