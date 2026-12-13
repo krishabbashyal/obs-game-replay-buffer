@@ -6,8 +6,15 @@
       1. its install location (Steam, Epic, Xbox, EA, Ubisoft, Rockstar, Riot, GOG, Battle.net)
       2. an "exe=Folder" entry in the settings
       3. behaviour: the focused window is fullscreen and the program renders with
-         DirectX / Vulkan / OpenGL for 5+ seconds. Games found this way are
-         remembered, so next time they are picked up even in windowed mode.
+         DirectX / Vulkan / OpenGL. Programs that load game-only libraries (Steam API,
+         Unity, FMOD, DLSS, anti-cheat...) are confirmed after 5 s; anything else must
+         stay fullscreen in front for 60 s. System tools, driver/peripheral software,
+         launchers and Microsoft apps (Snipping Tool, Photos...) never qualify on
+         behaviour alone. Games found this way are remembered, so next time they are
+         picked up even in windowed mode.
+  * A detected program only counts while it has a visible window, so background
+    services from launchers (EA app, updaters...) never start the buffer.
+  * "Not a game" hotkey: stops the buffer and permanently ignores the current program.
   * Saved replays go to <Clips folder>\<Game name>\.
   * The save hotkey (default Ctrl+Shift+S) ignores repeat presses during a cooldown.
   * Small overlay toasts + sounds when the buffer starts/stops and when a clip is saved.
@@ -83,7 +90,8 @@ local CP_UTF8 = 65001
 local GAME_CAPTURE_NAME  = "Game Capture"
 local GAME_AUDIO_NAME    = "Game Audio"
 local DISCORD_AUDIO_NAME = "Discord Audio"
-local FULLSCREEN_CONFIRM_SEC = 5
+local FULLSCREEN_CONFIRM_SEC  = 5    -- fullscreen + game libraries loaded
+local FULLSCREEN_UNSURE_SEC   = 60   -- fullscreen + 3D only (no game libraries seen)
 
 local DEFAULT_MAP = table.concat({
   "GTA5.exe=GTA 5", "GTA5_Enhanced.exe=GTA 5", "GTA5_BE.exe=GTA 5",
@@ -109,12 +117,58 @@ for _, e in ipairs({
   "battle.net.exe", "eadesktop.exe", "upc.exe", "riotclientux.exe", "galaxyclient.exe",
   "plex.exe", "netflix.exe", "kodi.exe", "blender.exe", "unity.exe", "unrealeditor.exe",
   "photoshop.exe", "resolve.exe", "premiere pro.exe", "afterfx.exe",
+  -- screenshot / capture tools (fullscreen overlays while you pick a region)
+  "snippingtool.exe", "screenclippinghost.exe", "screensketch.exe", "sharex.exe",
+  "greenshot.exe", "lightshot.exe", "flameshot.exe", "picpick.exe", "snagit32.exe",
+  "snagiteditor.exe", "powertoys.exe", "powertoys.screenruler.exe",
+  -- GPU / peripheral software and overlays
+  "radeonsoftware.exe", "amdrssrcext.exe", "amdrsserv.exe", "nvidia overlay.exe",
+  "nvidia share.exe", "nvidia web helper.exe", "lghub.exe", "icue.exe", "razer synapse.exe",
+  "steelseriesgg.exe", "msiafterburner.exe", "rtss.exe", "gamebar.exe", "gamebarftserver.exe",
+  -- launchers / front-ends
+  "xboxpcapp.exe", "xboxappservices.exe", "playnite.desktopapp.exe",
+  "playnite.fullscreenapp.exe", "heroic.exe", "launcher.exe", "rockstarservice.exe",
+  "socialclubhelper.exe", "eabackgroundservice.exe", "ealauncher.exe", "origin.exe",
+  "leagueclient.exe", "leagueclientux.exe", "riotclientservices.exe", "upc.exe",
+  "ubisoftconnect.exe", "bethesda.net_launcher.exe", "paradox launcher.exe", "dowser.exe",
+  "amazon games ui.exe", "itch.exe", "gog galaxy.exe", "steamvr.exe", "vrmonitor.exe",
+  "vrserver.exe", "oculusclient.exe", "lossless scaling.exe", "losslessscaling.exe",
 }) do NON_GAMES[e] = true end
+
+-- Libraries (almost) only games load. Matched against the start of each loaded DLL name.
+-- Generic ones like d3d11, xinput or dinput8 are left out: Explorer, Steam, Snipping Tool
+-- and GPU software load those too.
+local GAME_DLL_PREFIXES = {
+  "steam_api", "gameoverlayrenderer", "eossdk-", "galaxy64.dll", "galaxy.dll",
+  "discord_game_sdk", "unityplayer.dll", "gameassembly.dll", "mono-2.0-bdwgc",
+  "fmod", "aksoundengine", "bink", "nvngx_dlss", "sl.interposer", "amd_fidelityfx",
+  "ffx_", "libxess", "physx", "phys3d", "easyanticheat", "beclient", "xaudio2_7.dll",
+  "x3daudio1_7.dll", "d3dx9_", "d3dx10_", "d3dx11_", "openvr_api", "libovrrt",
+  "sdl2.dll", "sdl3.dll", "glfw", "allegro", "lwjgl",
+}
+
+-- Packaged/system app folders: only games if they also load game libraries.
+local SYSTEM_PATH_PATTERNS = {
+  "\\windowsapps\\microsoft%.", "\\windowsapps\\microsoftwindows%.", "\\systemapps\\",
+  "\\immersivecontrolpanel\\", "\\program files\\nvidia", "\\program files\\amd\\",
+  "\\program files\\intel\\", "\\program files\\windowsapps\\[^\\]*clipchamp",
+}
+
+-- Publishers of tools, drivers and peripherals: only games if they load game libraries.
+local TOOL_PUBLISHERS = {
+  "microsoft", "nvidia", "advanced micro devices", "intel", "realtek", "logitech",
+  "razer", "corsair", "steelseries", "playnite",
+}
 
 local IGNORE_FOLDERS = {
   ["steamworks shared"] = true, ["steamvr"] = true, ["wallpaper_engine"] = true,
   ["steam controller configs"] = true, ["launcher"] = true, ["riot client"] = true,
   ["epic online services"] = true, ["directx"] = true, ["_commonredist"] = true,
+  ["ea desktop"] = true, ["ea app"] = true, ["origin"] = true, ["social club"] = true,
+  ["rockstar games launcher"] = true, ["ubisoft connect"] = true,
+  ["lossless scaling"] = true, ["soundpad"] = true, ["fpsvr"] = true,
+  ["ovr advanced settings"] = true, ["ovr toolkit"] = true, ["desktop+"] = true,
+  ["blender"] = true, ["obs studio"] = true, ["spacedesk"] = true,
 }
 
 local IGNORE_EXE_PATTERNS = {
@@ -182,6 +236,7 @@ local pending_moves   = {}
 local setup_done      = false
 local script_settings = nil
 local hotkey_id       = obs.OBS_INVALID_HOTKEY_ID
+local notgame_id      = obs.OBS_INVALID_HOTKEY_ID
 local last_save_press = -1e9
 local cand_pid, cand_since = nil, 0
 
@@ -296,15 +351,23 @@ local function list_processes()
   return out
 end
 
--- Inspects loaded DLLs. Returns uses3d, is_browser:
+local function is_game_dll(m)
+  for _, pre in ipairs(GAME_DLL_PREFIXES) do
+    if m:sub(1, #pre) == pre then return true end
+  end
+  return false
+end
+
+-- Inspects loaded DLLs. Returns uses3d, is_browser, game_libs:
 --   uses3d: true / false, or nil when the process can't be inspected (e.g. anti-cheat)
 --   is_browser: built on a browser engine (Firefox/Chromium/CEF/Qt WebEngine)
+--   game_libs: loads a library that (almost) only games use (Steam API, Unity, FMOD...)
 local function inspect_modules(pid)
   local h = C.OpenProcess(0x0410, 0, pid) -- QUERY_INFORMATION | VM_READ
-  if h == nil then return nil, false end
+  if h == nil then return nil, false, false end
   local mods = ffi.new("void*[1024]")
   local needed = ffi.new("DWORD[1]")
-  local uses3d, browser = nil, false
+  local uses3d, browser, game_libs = nil, false, false
   if C.K32EnumProcessModulesEx(h, mods, ffi.sizeof(mods), needed, 0x03) ~= 0 then
     uses3d = false
     local n = math.min(tonumber(needed[0]) / ffi.sizeof("void*"), 1024)
@@ -314,11 +377,12 @@ local function inspect_modules(pid)
         local m = w2u(name):lower()
         if GFX_DLLS[m] then uses3d = true end
         if BROWSER_DLLS[m] then browser = true break end
+        if not game_libs and is_game_dll(m) then game_libs = true end
       end
     end
   end
   C.CloseHandle(h)
-  return uses3d, browser
+  return uses3d, browser, game_libs
 end
 
 local function file_exists(path)
@@ -379,10 +443,39 @@ local function friendly_name(path, exe)
   return sanitize((exe:gsub("%.[eE][xX][eE]$", "")))
 end
 
+local function has_bad_exe_pattern(lexe)
+  for _, bad in ipairs(IGNORE_EXE_PATTERNS) do
+    if lexe:find(bad, 1, true) then return true end
+  end
+  return false
+end
+
+local function is_system_path(lpath)
+  if lpath:find("^%a:\\windows\\") then return true end
+  for _, pat in ipairs(SYSTEM_PATH_PATTERNS) do
+    if lpath:find(pat) then return true end
+  end
+  return false
+end
+
+local function is_tool_publisher(path)
+  local company = path and version_string(path, "CompanyName")
+  if not company then return false end
+  company = company:lower()
+  for _, pub in ipairs(TOOL_PUBLISHERS) do
+    if company:find(pub, 1, true) then return true end
+  end
+  return false
+end
+
+-- Order matters: your ignore list beats everything, your exe=Folder list beats the
+-- built-in non-game list, and the non-game list beats remembered games (so a tool that
+-- was wrongly learned in an older version stops triggering).
 local function classify(exe, path)
   local lexe = exe:lower()
   if cfg.ignore_exes[lexe] then return false end
   if cfg.exe_map[lexe] then return cfg.exe_map[lexe] end
+  if NON_GAMES[lexe] then return false end
   if cfg.learned[lexe] then return cfg.learned[lexe].name end
   if not path then return false end
 
@@ -392,9 +485,7 @@ local function classify(exe, path)
     if s then
       local folder = path:sub(p1, p2 - 1)
       if IGNORE_FOLDERS[folder:lower()] then return false end
-      for _, bad in ipairs(IGNORE_EXE_PATTERNS) do
-        if lexe:find(bad, 1, true) then return false end
-      end
+      if has_bad_exe_pattern(lexe) then return false end
       return folder
     end
   end
@@ -436,6 +527,25 @@ local function enum_proc(hwnd, _)
 end
 jit.off(enum_proc)
 local enum_cb = ffi.cast("WNDENUMPROC", enum_proc)
+
+-- pids that own a visible top-level window (minimized counts as visible)
+local window_pids = {}
+local function collect_proc(hwnd, _)
+  if C.IsWindowVisible(hwnd) ~= 0 and C.GetWindow(hwnd, 4) == nil then
+    local pid = ffi.new("DWORD[1]")
+    C.GetWindowThreadProcessId(hwnd, pid)
+    window_pids[tonumber(pid[0])] = true
+  end
+  return 1
+end
+jit.off(collect_proc)
+local collect_cb = ffi.cast("WNDENUMPROC", collect_proc)
+
+local function refresh_window_pids()
+  window_pids = {}
+  C.EnumWindows(collect_cb, 0)
+end
+jit.off(refresh_window_pids)
 
 local function encode(s) return (s:gsub("#", "#22"):gsub(":", "#3A")) end
 
@@ -481,7 +591,7 @@ local function check_foreground()
 
   local lexe = c.exe:lower()
   local lpath = (c.path or ""):lower()
-  if cfg.ignore_exes[lexe] or NON_GAMES[lexe] or lpath:find("^%a:\\windows\\") then
+  if cfg.ignore_exes[lexe] or NON_GAMES[lexe] or has_bad_exe_pattern(lexe) then
     cand_pid = nil return nil
   end
   local cls = ffi.new("wchar_t[256]")
@@ -491,14 +601,23 @@ local function check_foreground()
     cand_pid = nil return nil
   end
   if looks_like_app_shell(c.path) then cand_pid = nil return nil end
-  local uses3d, browser = inspect_modules(pid)
+  local uses3d, browser, game_libs = inspect_modules(pid)
   if uses3d == false or browser then cand_pid = nil return nil end
+
+  -- Windows components, Microsoft Store apps, driver/peripheral tools: only with game libraries.
+  -- Checked once per process (the version-info lookup reads the exe from disk).
+  if c.tool == nil then c.tool = is_system_path(lpath) or is_tool_publisher(c.path) end
+  if c.tool and not game_libs then cand_pid = nil return nil end
 
   local t = now_sec()
   if cand_pid ~= pid then cand_pid, cand_since = pid, t return nil end
-  if t - cand_since < FULLSCREEN_CONFIRM_SEC then return nil end
+  -- game libraries: quick confirm. 3D only (or uninspectable, e.g. anti-cheat): must stay
+  -- fullscreen in front much longer, which overlays like Snipping Tool never do.
+  local need = game_libs and FULLSCREEN_CONFIRM_SEC or FULLSCREEN_UNSURE_SEC
+  if t - cand_since < need then return nil end
   cand_pid = nil
   learn(c)
+  log(game_libs and "  (game libraries loaded)" or "  (fullscreen 3D for " .. need .. "s, no game libraries seen)")
   return { pid = pid, exe = c.exe, game = c.game }
 end
 
@@ -651,10 +770,36 @@ local function stop_rb()
   we_started_rb = false
 end
 
+-- "Not a game" hotkey: forget the current detection and never treat that exe as a game again.
+local function not_a_game_pressed(pressed)
+  if not pressed then return end
+  if not active then
+    toast("warn", "No game detected", "Nothing to ignore")
+    return
+  end
+  local exe, game, lexe = active.exe, active.game, active.exe:lower()
+  cfg.ignore_exes[lexe] = true
+  cfg.learned[lexe] = nil
+  for _, c in pairs(proc_cache) do
+    if c.exe:lower() == lexe then c.game = false end
+  end
+  if script_settings ~= nil then
+    local ign = obs.obs_data_get_string(script_settings, "ignore") or ""
+    if ign ~= "" and not ign:match("\n$") then ign = ign .. "\n" end
+    obs.obs_data_set_string(script_settings, "ignore", ign .. exe)
+    obs.obs_data_set_string(script_settings, "learned", learned_to_string())
+  end
+  log("Marked as not a game: " .. exe .. " (" .. game .. ")")
+  active, missing_since, last_game = nil, nil, nil
+  stop_rb()
+  toast("warn", "Ignored " .. exe, "Won't be treated as a game again")
+end
+
 local function poll()
   if not setup_done then setup_done = first_time_setup() end
 
   local procs = list_processes()
+  refresh_window_pids()
   local alive, games = {}, {}
   for _, p in ipairs(procs) do
     alive[p.pid] = true
@@ -664,7 +809,12 @@ local function poll()
       c = { exe = p.exe, path = path, game = classify(p.exe, path) }
       proc_cache[p.pid] = c
     end
-    if c.game then games[#games + 1] = { pid = p.pid, exe = c.exe, game = c.game } end
+    -- Games have a window. Background processes (launcher services, updaters, tray tools)
+    -- don't count. The active game is kept while alive, so loading screens and
+    -- fullscreen/windowed switches that briefly drop the window don't stop the buffer.
+    if c.game and (window_pids[p.pid] or (active and active.pid == p.pid)) then
+      games[#games + 1] = { pid = p.pid, exe = c.exe, game = c.game }
+    end
   end
   for pid in pairs(proc_cache) do if not alive[pid] then proc_cache[pid] = nil end end
 
@@ -780,10 +930,19 @@ function script_update(s)
     local k, v = line:match("^(.-)%s*=%s*(.-)$")
     if k and k ~= "" and v ~= "" then cfg.exe_map[k:lower()] = v end
   end)
+  local dropped = {}
   parse_lines(obs.obs_data_get_string(s, "learned"), function(line)
     local k, v = line:match("^(.-)%s*=%s*(.-)$")
-    if k and k ~= "" and v ~= "" then cfg.learned[k:lower()] = { exe = k, name = v } end
+    if k and k ~= "" and v ~= "" then
+      -- drop tools an older version wrongly learned (e.g. Snipping Tool)
+      if NON_GAMES[k:lower()] then dropped[#dropped + 1] = k
+      else cfg.learned[k:lower()] = { exe = k, name = v } end
+    end
   end)
+  if #dropped > 0 then
+    obs.obs_data_set_string(s, "learned", learned_to_string())
+    log("Removed non-games from auto-detected list: " .. table.concat(dropped, ", "))
+  end
   parse_lines(obs.obs_data_get_string(s, "ignore"), function(line)
     cfg.ignore_exes[line:lower()] = true
   end)
@@ -797,12 +956,24 @@ function script_save(s)
     obs.obs_data_set_array(s, "save_hotkey", arr)
     obs.obs_data_array_release(arr)
   end
+  if notgame_id ~= obs.OBS_INVALID_HOTKEY_ID then
+    local arr = obs.obs_hotkey_save(notgame_id)
+    obs.obs_data_set_array(s, "notgame_hotkey", arr)
+    obs.obs_data_array_release(arr)
+  end
 end
 
 function script_load(s)
   script_settings = s
   hotkey_id = obs.obs_hotkey_register_frontend("game_replay_buffer.save",
     "Save Replay (game clip)", save_pressed)
+  notgame_id = obs.obs_hotkey_register_frontend("game_replay_buffer.not_a_game",
+    "Not a game (stop buffer + ignore this program)", not_a_game_pressed)
+  local ng = obs.obs_data_get_array(s, "notgame_hotkey")
+  if ng ~= nil then
+    obs.obs_hotkey_load(notgame_id, ng)
+    obs.obs_data_array_release(ng)
+  end
 
   local arr
   if obs.obs_data_get_bool(s, "hotkey_init") then
@@ -834,4 +1005,5 @@ function script_unload()
   obs.timer_remove(flush_toasts)
   pipe_write("quit")
   if enum_cb then enum_cb:free() enum_cb = nil end
+  if collect_cb then collect_cb:free() collect_cb = nil end
 end
